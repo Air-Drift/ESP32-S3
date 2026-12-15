@@ -318,7 +318,9 @@ void loop() {
       if (reportHandle) { vTaskDeleteWithCaps(reportHandle); reportHandle = nullptr; }   // finished during remember(): deleted now, not overwritten
       reporting = true;
       String* id = new String(cur.id);
-      if (xTaskCreatePinnedToCoreWithCaps(reportTask, "report", 12288, id, 1, &reportHandle, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { delete id; reporting = false; reportHandle = nullptr; }
+      // In PSRAM where the board has it; a board without keeps internal RAM.
+      uint32_t caps = psramFound() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+      if (xTaskCreatePinnedToCoreWithCaps(reportTask, "report", 12288, id, 1, &reportHandle, tskNO_AFFINITY, caps) != pdPASS) { delete id; reporting = false; reportHandle = nullptr; }
     }
   }
   if (isConnecting && !pendingSet && millis() - connectAt > 1500) {
