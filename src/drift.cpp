@@ -79,8 +79,12 @@ static void begin(const String& mood) {
   player::stop();
   set(TUNING);
   working = true; done = false;
-  if (xTaskCreatePinnedToCoreWithCaps(pickTask, "drift", 12288, new String(mood), 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) {
-    working = false; task = nullptr; msg = "Could not start a drift"; set(FAILED);
+  // A pick that finished but that the loop has not deleted yet: deleted now,
+  // or its handle would be overwritten and the task left suspended for good.
+  if (task) { vTaskDeleteWithCaps(task); task = nullptr; }
+  String* arg = new String(mood);
+  if (xTaskCreatePinnedToCoreWithCaps(pickTask, "drift", 12288, arg, 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) {
+    delete arg; working = false; task = nullptr; msg = "Could not start a drift"; set(FAILED);
   }
 }
 

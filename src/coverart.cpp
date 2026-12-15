@@ -501,7 +501,8 @@ void coverart::loop() {
     iconAsked = logo;
     if (logo.startsWith("http")) {
       busy = true;
-      if (xTaskCreatePinnedToCoreWithCaps(iconTask, "logo", 12288, new String(logo), 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { busy = false; task = nullptr; }
+      String* arg = new String(logo);
+      if (xTaskCreatePinnedToCoreWithCaps(iconTask, "logo", 12288, arg, 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { delete arg; busy = false; task = nullptr; }
       return;
     }
   }
@@ -510,7 +511,8 @@ void coverart::loop() {
   asked = t; nextAsk = millis() + 1100;
   busy = true;
   // Its stack in PSRAM: internal RAM is kept for the TLS handshake.
-  if (xTaskCreatePinnedToCoreWithCaps(lookupTask, "cover", 12288, new String(player::current().name + "\n" + t), 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { busy = false; task = nullptr; }
+  String* arg = new String(player::current().name + "\n" + t);
+  if (xTaskCreatePinnedToCoreWithCaps(lookupTask, "cover", 12288, arg, 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { delete arg; busy = false; task = nullptr; }
 }
 
 const uint16_t* coverart::image(int& side) {
