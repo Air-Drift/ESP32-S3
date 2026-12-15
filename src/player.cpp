@@ -90,15 +90,18 @@ static void audioTask(void*) {
   }
 }
 
-// The play report goes to Radio Browser over TLS: its own short-lived task,
-// so neither the decoder nor the screen waits for it.
+// The play report goes to Radio Browser: its own short-lived task, so neither
+// the decoder nor the screen waits for it. Its stack in PSRAM, as the drift and
+// cover tasks: 12 KB of internal RAM taken and given back at every station
+// start broke the heap up.
 static volatile bool reporting = false;   // one report at a time: quick drifts must not pile them up
+static TaskHandle_t reportHandle = nullptr;   // the last one, finished or not; player::loop deletes it
 static void reportTask(void* p) {
   String* id = (String*)p;
   directory::reportPlay(*id);
   delete id;
   reporting = false;
-  vTaskDelete(nullptr);
+  vTaskSuspend(nullptr);   // a stack made WithCaps is freed from outside
 }
 
 static void remember() {
@@ -307,13 +310,15 @@ void loop() {
   }
   static unsigned long codecAt = 0;
   if (millis() - codecAt > 500) { codecAt = millis(); refreshCodec(); }
+  if (!reporting && reportHandle) { vTaskDeleteWithCaps(reportHandle); reportHandle = nullptr; }
   if (justConnected) {
     justConnected = false;
     remember();
     if (!reporting) {
+      if (reportHandle) { vTaskDeleteWithCaps(reportHandle); reportHandle = nullptr; }   // finished during remember(): deleted now, not overwritten
       reporting = true;
       String* id = new String(cur.id);
-      if (xTaskCreate(reportTask, "report", 12288, id, 1, nullptr) != pdPASS) { delete id; reporting = false; }
+      if (xTaskCreatePinnedToCoreWithCaps(reportTask, "report", 12288, id, 1, &reportHandle, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { delete id; reporting = false; reportHandle = nullptr; }
     }
   }
   if (isConnecting && !pendingSet && millis() - connectAt > 1500) {
