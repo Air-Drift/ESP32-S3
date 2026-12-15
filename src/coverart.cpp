@@ -274,8 +274,11 @@ static int onJpeg(JPEGDRAW* d) {
   return 1;
 }
 
+// See-through parts blended onto white. Never 0xffffffff: to PNGdec that is
+// "ignore alpha", which for RGBA takes its S3 SIMD path, and its 16-byte
+// stores land before a row that is not 16-byte aligned, on the heap's header.
 static int onPng(PNGDRAW* d) {
-  if (d->y < into->h) ((PNG*)d->pUser)->getLineAsRGB565(d, into->px + d->y * into->w, PNG_RGB565_LITTLE_ENDIAN, 0xffffffff);   // see-through onto white
+  if (d->y < into->h) ((PNG*)d->pUser)->getLineAsRGB565(d, into->px + d->y * into->w, PNG_RGB565_LITTLE_ENDIAN, 0x00ffffff);
   return 1;
 }
 
