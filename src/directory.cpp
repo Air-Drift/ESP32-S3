@@ -5,6 +5,7 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <memory>
 
 String               directory::source;
 std::vector<Station> directory::stations;
@@ -24,15 +25,18 @@ static PsramAllocator psram;
 // GET a URL into a String. The site's files are not chunked, but Radio
 // Browser's answers can be, and getString() handles both.
 static bool fetch(const String& url, String& body, int* status = nullptr) {
-  WiFiClientSecure secure;
+  // A TLS client takes ~2 KB of internal RAM the moment it exists (its context
+  // is made in the constructor): only for HTTPS.
+  bool https = url.startsWith("https://");
+  std::unique_ptr<WiFiClientSecure> secure;
+  if (https) { secure.reset(new WiFiClientSecure); secure->setInsecure(); }  // the directory is public data; no CA bundle to keep current
   WiFiClient plain;
-  secure.setInsecure();  // the directory is public data; no CA bundle to keep current
-  HTTPClient http;
+  HTTPClient http;   // after the clients: destroyed before them
   http.setUserAgent(AD_USER_AGENT);
   http.setTimeout(15000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setReuse(false);
-  bool ok = url.startsWith("https://") ? http.begin(secure, url) : http.begin(plain, url);
+  bool ok = https ? http.begin(*secure, url) : http.begin(plain, url);
   if (!ok) { directory::error = "bad url"; return false; }
   int code = http.GET();
   if (status) *status = code;
