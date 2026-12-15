@@ -449,33 +449,37 @@ static bool songOf(String text, const String& station, String& artist, String& t
 }
 
 static void iconTask(void* arg) {
-  String* given = (String*)arg;              // the logo's URL
-  String url = *given; delete given;
-  bool found = fetchIcon(url);
-  Serial.printf("[cover] station logo %s: %s\n", url.c_str(), found ? "shown" : "not usable");
-  xSemaphoreTake(lock, portMAX_DELAY);
-  if (found) { std::swap(icon, iconNext); iconFor = url; } else iconFor = "";
-  xSemaphoreGive(lock);
+  {   // freed before the task stops: see pickTask in drift.cpp
+    String* given = (String*)arg;              // the logo's URL
+    String url = *given; delete given;
+    bool found = fetchIcon(url);
+    Serial.printf("[cover] station logo %s: %s\n", url.c_str(), found ? "shown" : "not usable");
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (found) { std::swap(icon, iconNext); iconFor = url; } else iconFor = "";
+    xSemaphoreGive(lock);
+  }
   busy = false;
   vTaskSuspend(nullptr);
 }
 
 static void lookupTask(void* arg) {
-  String* given = (String*)arg;              // "station\ntitle"
-  int nl = given->indexOf('\n');
-  String station = given->substring(0, nl), song = given->substring(nl + 1);
-  delete given;
-  String artist, name;
-  bool found = false;
-  if (songOf(song, station, artist, name)) {
-    String group = findGroup(artist, name);
-    if (group.length()) found = fetchCover(group);
-    Serial.printf("[cover] %s: %s\n", song.c_str(), found ? "cover found" : group.length() ? "no cover" : "no clear match");
+  {   // freed before the task stops: see pickTask in drift.cpp
+    String* given = (String*)arg;              // "station\ntitle"
+    int nl = given->indexOf('\n');
+    String station = given->substring(0, nl), song = given->substring(nl + 1);
+    delete given;
+    String artist, name;
+    bool found = false;
+    if (songOf(song, station, artist, name)) {
+      String group = findGroup(artist, name);
+      if (group.length()) found = fetchCover(group);
+      Serial.printf("[cover] %s: %s\n", song.c_str(), found ? "cover found" : group.length() ? "no cover" : "no clear match");
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (found) { std::swap(art, decoded); artSide = decodedSide; } else artSide = 0;
+    artFor = song;
+    xSemaphoreGive(lock);
   }
-  xSemaphoreTake(lock, portMAX_DELAY);
-  if (found) { std::swap(art, decoded); artSide = decodedSide; } else artSide = 0;
-  artFor = song;
-  xSemaphoreGive(lock);
   busy = false;
   vTaskSuspend(nullptr);   // the loop deletes it: a stack made WithCaps is freed from outside
 }
@@ -497,7 +501,8 @@ void coverart::loop() {
     iconAsked = logo;
     if (logo.startsWith("http")) {
       busy = true;
-      if (xTaskCreatePinnedToCoreWithCaps(iconTask, "logo", 12288, new String(logo), 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { busy = false; task = nullptr; }
+      String* arg = new String(logo);
+      if (xTaskCreatePinnedToCoreWithCaps(iconTask, "logo", 12288, arg, 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { delete arg; busy = false; task = nullptr; }
       return;
     }
   }
@@ -506,7 +511,8 @@ void coverart::loop() {
   asked = t; nextAsk = millis() + 1100;
   busy = true;
   // Its stack in PSRAM: internal RAM is kept for the TLS handshake.
-  if (xTaskCreatePinnedToCoreWithCaps(lookupTask, "cover", 12288, new String(player::current().name + "\n" + t), 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { busy = false; task = nullptr; }
+  String* arg = new String(player::current().name + "\n" + t);
+  if (xTaskCreatePinnedToCoreWithCaps(lookupTask, "cover", 12288, arg, 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) { delete arg; busy = false; task = nullptr; }
 }
 
 const uint16_t* coverart::image(int& side) {
