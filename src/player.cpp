@@ -28,7 +28,16 @@ static bool              pendingToggle = false, volDirty = false;
 static String            codecCache;
 static unsigned long     pendingAt = 0, connectAt = 0;
 static volatile bool     eofFlag = false;
-static unsigned long     eofAt = 0;
+// A stream that played and dropped is brought back: tries further and further
+// apart, for up to RECOVER_FOR, as a busy server (a full listener slot, a
+// moment of overload) often turns the first ones away. A station that never
+// started is not retried: that one is the listener's to judge.
+static const unsigned long RECOVER_FOR = 10UL * 60 * 1000;
+static const unsigned long STEADY_AFTER = 60000;   // this long playing again and a drop is a new one
+static volatile bool     recovering = false;     // read by the audio task when a connect fails
+static unsigned long     dropAt = 0;
+static unsigned long     retryFrom = 0, retryWait = 0;   // the next try, none while retryWait is 0
+static volatile bool     openFailed = false;     // a retry's connect failed; the main loop schedules the next
 static int               retries = 0;
 static int               vol = DEFAULT_VOLUME;
 static bool              debug = false;   // print the decoder's own info lines
@@ -153,19 +162,25 @@ void player::begin() {
   Serial.printf("[player] I2S on BCLK %d, LRC %d, DOUT %d; volume %d\n", PIN_I2S_BCLK, PIN_I2S_LRC, PIN_I2S_DOUT, vol);
 }
 
-// A play request: noted at once so the screen and the page can show
-// "connecting", and carried out by the audio task, so the connect (which
-// can take seconds) blocks nobody who is drawing.
-bool player::play(const Station& s, int index) {
-  if (s.url.isEmpty()) { lastErr = "station has no stream"; return false; }
+// Hands a station to the audio task, which opens it.
+static void request(const Station& s, int index) {
   cur = s; curIndex = index;
   streamTitle = ""; bitrate = 0; lastErr = "";
-  isPaused = false; eofFlag = false; retries = 0;
+  isPaused = false; eofFlag = false; openFailed = false;
   wantPlaying = true; isConnecting = true;
   xSemaphoreTake(pendLock, portMAX_DELAY);
   pendingSt = s; pendingIdx = index;
   xSemaphoreGive(pendLock);
   pendingAt = millis(); pendingSet = true;
+}
+
+// A play request: noted at once so the screen and the page can show
+// "connecting", and carried out by the audio task, so the connect (which
+// can take seconds) blocks nobody who is drawing.
+bool player::play(const Station& s, int index) {
+  if (s.url.isEmpty()) { lastErr = "station has no stream"; return false; }
+  recovering = false; retryWait = 0; retries = 0;   // asked for: whatever was being brought back is over
+  request(s, index);
   return true;
 }
 
@@ -186,6 +201,8 @@ static void connectNow() {
   connectAt = millis();
   if (ok) {
     justConnected = true;
+  } else if (wantPlaying && recovering) {
+    openFailed = true;   // the main loop waits and tries again
   } else if (wantPlaying) {
     wantPlaying = false; isConnecting = false;
     lastErr = "Couldn't open this station";
@@ -200,6 +217,7 @@ bool player::playIndex(int i) {
 
 void player::stop() {
   wantPlaying = false; isConnecting = false; pendingSet = false;
+  recovering = false; retryWait = 0;
   wantStop = true;                       // the audio task stops it; never wait behind a connect here
   isPaused = false; streamTitle = "";
   Serial.println("[player] stopped");
@@ -208,6 +226,7 @@ void player::stop() {
 // Pause and volume are noted at once and applied on the next loop, so a tap
 // or a click never waits behind the decoder's network reads.
 void player::togglePause() {
+  if (retryWait) { retryWait = 1; return; }   // waiting to try again: a tap tries now
   if (isConnecting || pendingSet) return;
   if (wantPlaying || isPaused) { isPaused = !isPaused; pendingToggle = !pendingToggle; }
   else if (!cur.url.isEmpty()) play(cur, curIndex);
@@ -279,18 +298,40 @@ static void giveUp(const char* why) {
   Serial.printf("[player] %s; stopped\n", why);
 }
 
-// A dropped stream comes back on its own: three tries, a few seconds apart.
-static void watchdog() {
-  if (!eofFlag) return;
-  if (!eofAt) { eofAt = millis(); return; }
-  if (millis() - eofAt < 4000) return;
-  eofFlag = false; eofAt = 0;
+// A failure while a dropped stream is being brought back: another try,
+// later, until RECOVER_FOR has passed since the drop.
+static void retryLater(const char* why) {
   if (!wantPlaying || cur.url.isEmpty()) return;
-  if (retries++ >= 3) { lastErr = "The station stopped"; wantPlaying = false; Serial.println("[player] stream ended; giving up"); return; }
-  Serial.printf("[player] stream ended; reconnecting (%d/3)\n", retries);
-  int r = retries;
-  player::play(cur, curIndex);
-  retries = r;
+  unsigned long now = millis();
+  if (!recovering) { recovering = true; dropAt = now; retries = 0; }
+  if (now - dropAt > RECOVER_FOR) {
+    recovering = false; retryWait = 0;
+    Serial.printf("[player] %s; giving up after %lu min\n", why, RECOVER_FOR / 60000);
+    giveUp(why);
+    return;
+  }
+  static const uint8_t waits[] = {4, 10, 20, 30, 60};   // seconds; the last one repeats
+  retryWait = waits[min(retries, (int)sizeof(waits) - 1)] * 1000UL;
+  retryFrom = now;
+  retries++;
+  isConnecting = true;   // the screen and the page show it coming back
+  wantStop = true;       // whatever is left of the old stream lets go of its slot meanwhile
+  Serial.printf("[player] %s; trying again in %lu s (try %d)\n", why, retryWait / 1000, retries);
+}
+
+static void watchdog() {
+  if (eofFlag) { eofFlag = false; retryLater("stream ended"); }
+  if (openFailed) { openFailed = false; retryLater("Couldn't open this station"); }
+  if (retryWait && millis() - retryFrom >= retryWait) {
+    retryWait = 0;
+    Serial.printf("[player] reconnecting (try %d)\n", retries);
+    request(cur, curIndex);
+  }
+  // Playing steadily again: the drop is over, and the next one starts afresh.
+  if (recovering && wantPlaying && !isConnecting && !pendingSet && !retryWait && millis() - connectAt > STEADY_AFTER) {
+    recovering = false; retries = 0;
+    Serial.println("[player] stream back");
+  }
 }
 
 namespace player {
@@ -316,10 +357,12 @@ void loop() {
       if (xTaskCreate(reportTask, "report", 12288, id, 1, nullptr) != pdPASS) { delete id; reporting = false; }
     }
   }
-  if (isConnecting && !pendingSet && millis() - connectAt > 1500) {
+  if (isConnecting && !pendingSet && !retryWait && millis() - connectAt > 1500) {
     bool running = audio.isRunning() && audio.inBufferFilled() > 4096;
     if (running) isConnecting = false;
-    else if (millis() - connectAt > 15000) giveUp("This station isn't answering");
+    else if (millis() - connectAt > 15000) {
+      if (recovering) retryLater("This station isn't answering"); else giveUp("This station isn't answering");
+    }
   }
   // Connected is not the same as playing: a station can open and then send
   // nothing the decoder can use, or stop sending. Silence from the start is
@@ -327,7 +370,7 @@ void loop() {
   if (wantPlaying && !isConnecting && !isPaused && !pendingSet && !eofFlag && millis() - connectAt > 9000) {
     unsigned long heard = spectrum::heard();
     bool sinceConnect = (long)(heard - connectAt) > 0;
-    if (!sinceConnect) giveUp("No sound from this station");
+    if (!sinceConnect) { if (recovering) retryLater("No sound from this station"); else giveUp("No sound from this station"); }
     else if (millis() - heard > 8000) { Serial.println("[player] no sound for 8 s"); eofFlag = true; }
   }
   watchdog();
