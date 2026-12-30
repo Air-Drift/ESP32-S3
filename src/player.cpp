@@ -71,6 +71,60 @@ static void onAudio(Audio::msg_t m) {
   }
 }
 
+// A station that sends in bursts, or no faster than it plays, keeps the buffer
+// at the decoder's minimum and stutters at every gap. So once a stream has run
+// dry, the sound waits until some seconds are in hand, more each time it
+// happens again. A station that never runs dry starts as fast as ever.
+//
+// The wait is on the library's decoding task, inside its locks, while the audio
+// task goes on filling the buffer. Whatever needs those locks must end it well
+// within the library's own timeouts (300 ms for a pause, 1 s for a stop).
+static const uint8_t     HOLD_SECONDS[] = {4, 8, 12};
+static const unsigned long DRY_AFTER = 120;       // ms without sound; the I2S buffers hold about 90
+static volatile bool     holdOff = true;          // no waiting: nothing is playing, or it is being closed
+static volatile bool     gapExpected = true;      // the next gap is a start or a pause, not a dry stream
+static volatile uint8_t  holdLevel = 0;           // how often this stream has run dry
+static volatile unsigned long aliveAt = 0;        // sound last handed over, or being waited for
+static volatile uint32_t heldMs = 0, heldBytes = 0;   // the last wait, for the main loop to print
+
+// The library's own "stop decoding, I am closing this" flag, which it raises
+// before it waits for the decoding task. It is private and there is no getter;
+// an explicit instantiation may name it, and stops compiling if it goes.
+static bool Audio::* libraryStopping();
+template <bool Audio::* M> struct Peek { friend bool Audio::* libraryStopping() { return M; } };
+template struct Peek<&Audio::m_f_lockInBuffer>;
+
+void player::beforeSound() {
+  static unsigned long last = 0;
+  static uint32_t left = 0;     // bytes in hand when sound was last handed over
+  unsigned long now = millis();
+  // A gap with plenty in hand is some other hiccup, and waiting would only
+  // lengthen it. The decoder stops at its largest block: 16 to 18 KB, or
+  // 64 KB for the codecs with big frames.
+  int codec = audio.getCodec();
+  bool big = codec >= 5 && codec <= 7;   // FLAC, Opus, Vorbis: the library keeps the names private
+  bool dry = !gapExpected && !holdOff && now - last > DRY_AFTER && left < (big ? 70000 : 22000);
+  gapExpected = false;
+  if (dry) {
+    uint32_t rate = audio.getBitRate() / 8;
+    if (rate < 2000 || rate > 200000) rate = 16000;
+    uint32_t seconds = HOLD_SECONDS[min((int)holdLevel, (int)sizeof(HOLD_SECONDS) - 1)];
+    if (holdLevel < sizeof(HOLD_SECONDS)) holdLevel = holdLevel + 1;
+    uint32_t want = min(audio.inBufferFilled() + seconds * rate, audio.getInBufferSize() / 4 * 3);
+    unsigned long most = seconds * 1500 + 1000;   // a stream slower than it plays never gets there
+    while (audio.inBufferFilled() < want && millis() - now < most) {
+      if (holdOff || gapExpected || wantStop || pendingSet || !audio.isRunning()) break;
+      if (audio.*libraryStopping()) break;        // the library is closing the stream itself, and waits for this task
+      aliveAt = millis();
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    heldBytes = audio.inBufferFilled(); heldMs = millis() - now;
+  }
+  last = millis();
+  aliveAt = last;
+  left = audio.inBufferFilled();
+}
+
 static void connectNow();
 
 // Everything that talks to the stream runs here: opening one takes DNS, a
@@ -79,7 +133,7 @@ static void connectNow();
 static void audioTask(void*) {
   for (;;) {
     if (wantStop) {
-      wantStop = false;
+      wantStop = false; holdOff = true;
       LOCK(); audio.stopSong(); UNLOCK();
     }
     if (pendingSet && millis() - pendingAt >= 120) connectNow();
@@ -180,11 +234,13 @@ static void connectNow() {
   pendingSet = false;
   connectAt = millis();   // the connect itself can take a while: time it from here
   LOCK();
+  holdOff = true;
   audio.stopSong();
   Serial.printf("[player] %s  (%s %s %u kbps)\n", s.name.c_str(), s.country.c_str(), s.codec.c_str(), s.bitrate);
   Serial.printf("[player] %s\n", s.url.c_str());
   bool ok = audio.connecttohost(s.url.c_str());
   if (ok && !wantPlaying && !pendingSet) { audio.stopSong(); ok = false; }   // stopped while it was opening
+  if (ok) { holdLevel = 0; gapExpected = true; holdOff = false; }
   UNLOCK();
   connectAt = millis();
   if (ok) {
@@ -212,7 +268,7 @@ void player::stop() {
 // or a click never waits behind the decoder's network reads.
 void player::togglePause() {
   if (isConnecting || pendingSet) return;
-  if (wantPlaying || isPaused) { isPaused = !isPaused; pendingToggle = !pendingToggle; }
+  if (wantPlaying || isPaused) { gapExpected = true; isPaused = !isPaused; pendingToggle = !pendingToggle; }
   else if (!cur.url.isEmpty()) play(cur, curIndex);
 }
 
@@ -249,6 +305,7 @@ static int decodeCoreId = 0;
 int  player::decodeCore() { return decodeCoreId; }
 void player::setDecodeCore(int core) {
   decodeCoreId = core;
+  gapExpected = true;
   LOCK(); audio.setAudioTaskCore(core); UNLOCK();
   Serial.printf("[player] decoding on core %d\n", core);
 }
@@ -300,6 +357,7 @@ namespace player {
 void loop() {
   if (pendingToggle) {
     pendingToggle = false;
+    gapExpected = true;
     audio.pauseResume();   // a flag in the library; safe from here, as its examples do
     Serial.println(isPaused ? "[player] paused" : "[player] playing");
   }
@@ -308,6 +366,7 @@ void loop() {
     audio.setVolume(vol);
     prefs.putInt("vol", vol);
   }
+  if (heldMs) { Serial.printf("[player] ran dry: waited %lu ms, %lu KB in hand\n", (unsigned long)heldMs, (unsigned long)heldBytes / 1024); heldMs = 0; }
   static unsigned long codecAt = 0;
   if (millis() - codecAt > 500) { codecAt = millis(); refreshCodec(); }
   if (!reporting && reportHandle) { vTaskDeleteWithCaps(reportHandle); reportHandle = nullptr; }
@@ -332,7 +391,7 @@ void loop() {
   // nothing the decoder can use, or stop sending. Silence from the start is
   // a station that does not work; silence later is a drop, retried as one.
   if (wantPlaying && !isConnecting && !isPaused && !pendingSet && !eofFlag && millis() - connectAt > 9000) {
-    unsigned long heard = spectrum::heard();
+    unsigned long heard = aliveAt;
     bool sinceConnect = (long)(heard - connectAt) > 0;
     if (!sinceConnect) giveUp("No sound from this station");
     else if (millis() - heard > 8000) { Serial.println("[player] no sound for 8 s"); eofFlag = true; }

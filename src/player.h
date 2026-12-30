@@ -31,4 +31,5 @@ namespace player {
   void    resumeLast();           // after a reboot, when AUTO_RESUME
   void    forgetState();          // drop the saved station and volume
   void    loop();                 // reconnects a dropped stream
+  void    beforeSound();          // for the decoding task, before each block of sound: waits while a dry stream fills up
 }

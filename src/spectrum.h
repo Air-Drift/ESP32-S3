@@ -7,5 +7,4 @@
 namespace spectrum {
   void enable(bool on);                       // collect samples (only while it is shown)
   bool read(float* bands, int n, uint32_t rate);  // false while there is nothing to read
-  unsigned long heard();                      // millis() when the decoder last handed over sound
 }

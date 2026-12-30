@@ -1,4 +1,5 @@
 #include "spectrum.h"
+#include "player.h"
 #include <esp_dsp.h>
 #include <esp_heap_caps.h>
 
@@ -15,14 +16,13 @@ static volatile bool on = false;
 // 32-bit left-justified samples, before volume. Mix to mono, 16 bits.
 static volatile unsigned long heardAt = 0;
 void audio_process_raw_samples(int32_t* buff, int16_t words) {
+  player::beforeSound();   // may wait here, while a stream that ran dry fills up again
   heardAt = millis();
   if (!on || !ring) return;
   uint32_t h = head;
   for (int i = 0; i + 1 < words; i += 2) ring[h++ & (RING - 1)] = (int16_t)((buff[i] >> 17) + (buff[i + 1] >> 17));
   head = h;
 }
-
-unsigned long spectrum::heard() { return heardAt; }
 
 void spectrum::enable(bool want) {
   if (want && !ring) {
