@@ -203,6 +203,10 @@ void player::begin() {
   // The codec follows the master clock at any rate, so streams play at their
   // own rate: the library's resampler falls behind real time (`resample on`
   // to try it).
+  // Ask for streams as the library's 4.0.1 did, and radios up to 0.5.2 with it:
+  // as a browser, and without checking certificates. Many small stations have
+  // one that is expired or their own, and this is public radio.
+  audio.setRequestPolicy(Audio::POLICY_V4_0_1);
   audio.setVolume(vol);
   audio.setConnectionTimeout(6000, 12000);
   // Core 1 does audio; WiFi, the web page and the console share core 0.
