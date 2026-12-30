@@ -20,6 +20,8 @@
 #include "power.h"
 #include "coverart.h"
 #include "drift.h"
+#include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
 
 static bool resumed = false;
 static bool radioOn = false;
@@ -33,7 +35,17 @@ static void startRadio() {
   devinfo::begin();
 }
 
+// TLS from PSRAM. The framework gives mbedTLS internal RAM only, and one
+// session takes 40-50 KB of it: after hours of play what is left is too
+// broken up for another, and every HTTPS station, logo and Drift list fails
+// with "SSL - Memory allocation failed". PSRAM has megabytes to spare;
+// internal RAM stays the fallback.
+static void* tlsCalloc(size_t n, size_t size) {
+  return heap_caps_calloc_prefer(n, size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
 void setup() {
+  if (psramFound()) mbedtls_platform_set_calloc_free(tlsCalloc, heap_caps_free);
   Serial.begin(115200);
 #if ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(5);   // never stall the radio because nobody is reading the USB port

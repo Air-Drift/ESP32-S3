@@ -9,6 +9,7 @@
 #include <JPEGDEC.h>
 #include <PNGdec.h>
 #include <esp_heap_caps.h>
+#include <memory>
 #include <new>
 #include <vector>
 
@@ -237,11 +238,13 @@ static uint8_t* fetchBytes(const String& from, int& got, int cap) {
   got = 0;
   String url = resolve(from);
   if (url.isEmpty()) return nullptr;
-  NetworkClient plain; WiFiClientSecure tls; HTTPClient http;
-  tls.setInsecure();   // public images, as the directory's data
   bool secure = url.startsWith("https://");
-  if (!beginGet(http, secure ? (NetworkClient&)tls : plain, url, secure)) {
-    char why[100] = ""; if (secure) tls.lastError(why, sizeof why);
+  NetworkClient plain;
+  std::unique_ptr<WiFiClientSecure> tls;   // ~2 KB of internal RAM once made: only for HTTPS
+  if (secure) { tls.reset(new WiFiClientSecure); tls->setInsecure(); }   // public images, as the directory's data
+  HTTPClient http;   // after the clients: destroyed before them
+  if (!beginGet(http, secure ? (NetworkClient&)*tls : plain, url, secure)) {
+    char why[100] = ""; if (secure) tls->lastError(why, sizeof why);
     if (*why) Serial.printf("[cover] TLS: %s\n", why);
     return nullptr;
   }
