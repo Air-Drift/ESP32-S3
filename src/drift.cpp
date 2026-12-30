@@ -45,20 +45,25 @@ static void fresh(std::vector<Station>& rows, int cap) {
 }
 
 static void pickTask(void* arg) {
-  String* m = (String*)arg;
-  String mood = *m; delete m;
-  std::vector<Station> rows;
-  taskErr = "";
-  vTaskDelay(pdMS_TO_TICKS(600));   // the old station's connection closing (see begin)
-  if (mood.length()) {
-    if (directory::fetch("tag:" + mood, rows)) fresh(rows, POOL_MOOD);
-  } else {
-    for (int attempt = 0; attempt < 4 && rows.empty(); attempt++) {
-      if (directory::fetch(String("country:") + weightedCountry().code, rows)) fresh(rows, POOL_COUNTRY);
+  // Everything that owns memory lives in this block and is freed when it ends:
+  // the task never returns, and what is left on its stack when the loop
+  // deletes it is never destroyed.
+  {
+    String* m = (String*)arg;
+    String mood = *m; delete m;
+    std::vector<Station> rows;
+    taskErr = "";
+    vTaskDelay(pdMS_TO_TICKS(600));   // the old station's connection closing (see begin)
+    if (mood.length()) {
+      if (directory::fetch("tag:" + mood, rows)) fresh(rows, POOL_MOOD);
+    } else {
+      for (int attempt = 0; attempt < 4 && rows.empty(); attempt++) {
+        if (directory::fetch(String("country:") + weightedCountry().code, rows)) fresh(rows, POOL_COUNTRY);
+      }
     }
+    if (rows.empty()) taskErr = "Nothing answered on that part of the dial. Try again.";
+    pool.swap(rows);   // rows now holds the old pool's buffer, freed below
   }
-  if (rows.empty()) taskErr = "Nothing answered on that part of the dial. Try again.";
-  pool.swap(rows);
   done = true;
   working = false;
   vTaskSuspend(nullptr);   // the loop deletes it, as with the cover task
@@ -74,8 +79,12 @@ static void begin(const String& mood) {
   player::stop();
   set(TUNING);
   working = true; done = false;
-  if (xTaskCreatePinnedToCoreWithCaps(pickTask, "drift", 12288, new String(mood), 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) {
-    working = false; task = nullptr; msg = "Could not start a drift"; set(FAILED);
+  // A pick that finished but that the loop has not deleted yet: deleted now,
+  // or its handle would be overwritten and the task left suspended for good.
+  if (task) { vTaskDeleteWithCaps(task); task = nullptr; }
+  String* arg = new String(mood);
+  if (xTaskCreatePinnedToCoreWithCaps(pickTask, "drift", 12288, arg, 1, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) {
+    delete arg; working = false; task = nullptr; msg = "Could not start a drift"; set(FAILED);
   }
 }
 
