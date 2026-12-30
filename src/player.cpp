@@ -3,6 +3,7 @@
 #include "directory.h"
 #include "spectrum.h"
 #include <Audio.h>
+#include <WiFi.h>
 #include <Preferences.h>
 #ifdef ES8311_ADDR
 #include "boards/es8311.h"
@@ -39,6 +40,15 @@ static unsigned long     dropAt = 0;
 static unsigned long     retryFrom = 0, retryWait = 0;   // the next try, none while retryWait is 0
 static volatile bool     openFailed = false;     // a retry's connect failed; the main loop schedules the next
 static int               retries = 0;
+// Every play, stop and give-up moves this on. An open can take many seconds,
+// and one that ends after the listener has moved on must change nothing. It
+// moves, and an open's result is judged by it, under pendLock, together with
+// wantPlaying and isConnecting.
+static volatile uint32_t wanted = 0;
+static uint32_t          pendingFor = 0;         // the value the waiting request belongs to
+static volatile uint32_t connectedFor = 0;       // the value the last opened stream belongs to
+static volatile bool     hasPlayed = false;      // this stream has given sound
+static volatile bool     opening = false;        // the audio task is inside connectNow
 static int               vol = DEFAULT_VOLUME;
 static bool              debug = false;   // print the decoder's own info lines
 
@@ -46,13 +56,16 @@ static bool              debug = false;   // print the decoder's own info lines
 #define UNLOCK() xSemaphoreGiveRecursive(lock)
 
 // Events arrive on the task that calls audio.loop(), so share them under the lock.
+// The stream has started, unless this is news of the one before it.
+static void started() { if (!retryWait && !pendingSet) isConnecting = false; }
+
 static void onAudio(Audio::msg_t m) {
   switch (m.e) {
     case Audio::evt_streamtitle:
       xSemaphoreTake(titleLock, portMAX_DELAY);
       streamTitle = m.msg ? m.msg : "";
       xSemaphoreGive(titleLock);
-      isConnecting = false;
+      started();
       Serial.printf("[now] %s\n", streamTitle.c_str());
       break;
     case Audio::evt_name:
@@ -60,16 +73,18 @@ static void onAudio(Audio::msg_t m) {
       break;
     case Audio::evt_bitrate:
       bitrate = m.msg ? strtoul(m.msg, nullptr, 10) / 1000 : 0;
-      isConnecting = false;
+      started();
       break;
     case Audio::evt_eof:
-      eofFlag = true;
+      // The library closes a stream before it reports its end; if one is
+      // running, this is the late report of the station before it.
+      if (!audio.isRunning() && !pendingSet) eofFlag = true;
       break;
     case Audio::evt_log:
       Serial.printf("[audio] %s\n", m.msg ? m.msg : "");
       break;
     case Audio::evt_info:
-      if (m.msg && strstr(m.msg, "stream ready")) isConnecting = false;
+      if (m.msg && strstr(m.msg, "stream ready")) started();
       if (debug) Serial.printf("[info] %s\n", m.msg ? m.msg : "");
       break;
     case Audio::evt_lasthost:
@@ -131,6 +146,7 @@ void player::beforeSound() {
   }
   last = millis();
   aliveAt = last;
+  if (!holdOff) hasPlayed = true;
   left = audio.inBufferFilled();
 }
 
@@ -226,13 +242,15 @@ void player::begin() {
 // Hands a station to the audio task, which opens it.
 static void request(const Station& s, int index) {
   cur = s; curIndex = index;
-  streamTitle = ""; bitrate = 0; lastErr = "";
+  streamTitle = ""; bitrate = 0;
+  xSemaphoreTake(pendLock, portMAX_DELAY);
+  lastErr = "";
   isPaused = false; eofFlag = false; openFailed = false;
   wantPlaying = true; isConnecting = true;
-  xSemaphoreTake(pendLock, portMAX_DELAY);
   pendingSt = s; pendingIdx = index;
-  xSemaphoreGive(pendLock);
+  wanted = wanted + 1; pendingFor = wanted;
   pendingAt = millis(); pendingSet = true;
+  xSemaphoreGive(pendLock);
 }
 
 // A play request: noted at once so the screen and the page can show
@@ -249,28 +267,39 @@ bool player::play(const Station& s, int index) {
 static void connectNow() {
   xSemaphoreTake(pendLock, portMAX_DELAY);
   Station s = pendingSt;
-  xSemaphoreGive(pendLock);
-  pendingSet = false;
+  uint32_t mine = pendingFor;
   connectAt = millis();   // the connect itself can take a while: time it from here
+  opening = true;         // both before pendingSet goes: the main loop times by them once it has
+  pendingSet = false;
+  xSemaphoreGive(pendLock);
   LOCK();
   holdOff = true;
   audio.stopSong();
+  eofFlag = false; hasPlayed = false;   // those were the last stream's
   Serial.printf("[player] %s  (%s %s %u kbps)\n", s.name.c_str(), s.country.c_str(), s.codec.c_str(), s.bitrate);
   Serial.printf("[player] %s\n", s.url.c_str());
   bool ok = audio.connecttohost(s.url.c_str());
-  if (ok && !wantPlaying && !pendingSet) { audio.stopSong(); ok = false; }   // stopped while it was opening
-  if (ok) { holdLevel = 0; gapExpected = true; holdOff = false; }
-  UNLOCK();
-  connectAt = millis();
-  if (ok) {
-    justConnected = true;
-  } else if (wantPlaying && recovering) {
-    openFailed = true;   // the main loop waits and tries again
-  } else if (wantPlaying) {
-    wantPlaying = false; isConnecting = false;
-    lastErr = "Couldn't open this station";
-    Serial.println("[player] " + lastErr);
+  // Judged and noted in one piece: a stop or another station asked for while
+  // it was opening makes it nobody's.
+  xSemaphoreTake(pendLock, portMAX_DELAY);
+  bool stale = mine != wanted;
+  if (!stale) {
+    connectAt = millis();
+    if (ok) {
+      holdLevel = 0; gapExpected = true; holdOff = false;
+      connectedFor = mine; justConnected = true;
+    } else if (recovering) {
+      openFailed = true;   // the main loop waits and tries again
+    } else {
+      wantPlaying = false; isConnecting = false;
+      lastErr = "Couldn't open this station";
+    }
   }
+  xSemaphoreGive(pendLock);
+  if (ok && stale) audio.stopSong();
+  UNLOCK();
+  if (!ok && !stale) Serial.println("[player] could not open it");
+  opening = false;
 }
 
 bool player::playIndex(int i) {
@@ -278,9 +307,17 @@ bool player::playIndex(int i) {
   return play(directory::stations[i], i);
 }
 
-void player::stop() {
+// Nothing is wanted any more, and whatever is still opening is nobody's.
+static void wantNothing() {
+  xSemaphoreTake(pendLock, portMAX_DELAY);
   wantPlaying = false; isConnecting = false; pendingSet = false;
   recovering = false; retryWait = 0;
+  wanted = wanted + 1;
+  xSemaphoreGive(pendLock);
+}
+
+void player::stop() {
+  wantNothing();
   wantStop = true;                       // the audio task stops it; never wait behind a connect here
   isPaused = false; streamTitle = "";
   Serial.println("[player] stopped");
@@ -290,7 +327,7 @@ void player::stop() {
 // or a click never waits behind the decoder's network reads.
 void player::togglePause() {
   if (retryWait) { retryWait = 1; return; }   // waiting to try again: a tap tries now
-  if (isConnecting || pendingSet) return;
+  if (isConnecting || pendingSet || opening) return;
   if (wantPlaying || isPaused) { gapExpected = true; isPaused = !isPaused; pendingToggle = !pendingToggle; }
   else if (!cur.url.isEmpty()) play(cur, curIndex);
 }
@@ -316,10 +353,14 @@ int  player::volume()       { return vol; }
 bool player::running()      { return (wantPlaying && !isConnecting) || isPaused; }
 bool player::paused()       { return isPaused; }
 bool player::connecting()   { return isConnecting; }
+bool player::comingBack()   { return recovering; }
 const Station& player::current() { return cur; }
 int  player::currentIndex() { return curIndex; }
 String player::title()      { xSemaphoreTake(titleLock, portMAX_DELAY); String t = streamTitle; xSemaphoreGive(titleLock); return t; }
-String player::lastError()  { return lastErr; }
+String player::lastError() {
+  if (!pendLock) return lastErr;   // the charge screen: the player has not begun
+  xSemaphoreTake(pendLock, portMAX_DELAY); String e = lastErr; xSemaphoreGive(pendLock); return e;
+}
 uint32_t player::buffered()  { return audio.inBufferFilled(); }
 uint32_t player::bufferSize(){ return audio.getInBufferSize(); }
 uint32_t player::sampleRate(){ return audio.getSampleRate(); }
@@ -356,8 +397,8 @@ void player::resumeLast() {
 }
 
 static void giveUp(const char* why) {
+  wantNothing();
   lastErr = why;
-  wantPlaying = false; isConnecting = false;
   wantStop = true;   // the audio task stops it
   Serial.printf("[player] %s; stopped\n", why);
 }
@@ -368,14 +409,14 @@ static void retryLater(const char* why) {
   if (!wantPlaying || cur.url.isEmpty()) return;
   unsigned long now = millis();
   if (!recovering) { recovering = true; dropAt = now; retries = 0; }
-  if (now - dropAt > RECOVER_FOR) {
-    recovering = false; retryWait = 0;
+  static const uint8_t waits[] = {4, 10, 20, 30, 60};   // seconds; the last one repeats
+  unsigned long wait = waits[min(retries, (int)sizeof(waits) - 1)] * 1000UL;
+  if (now - dropAt + wait >= RECOVER_FOR) {   // no try is asked for after the deadline
     Serial.printf("[player] %s; giving up after %lu min\n", why, RECOVER_FOR / 60000);
     giveUp(why);
     return;
   }
-  static const uint8_t waits[] = {4, 10, 20, 30, 60};   // seconds; the last one repeats
-  retryWait = waits[min(retries, (int)sizeof(waits) - 1)] * 1000UL;
+  retryWait = wait;
   retryFrom = now;
   retries++;
   isConnecting = true;   // the screen and the page show it coming back
@@ -384,15 +425,32 @@ static void retryLater(const char* why) {
 }
 
 static void watchdog() {
-  if (eofFlag) { eofFlag = false; retryLater("stream ended"); }
+  // Paused, nothing is brought back: that would start the sound again. The
+  // flag waits for the listener.
+  if (eofFlag && !isPaused && !pendingSet && !opening) {
+    eofFlag = false;
+    if (hasPlayed || recovering) retryLater("stream ended");
+    else if (wantPlaying) giveUp("The station stopped");
+  }
   if (openFailed) { openFailed = false; retryLater("Couldn't open this station"); }
-  if (retryWait && millis() - retryFrom >= retryWait) {
-    retryWait = 0;
-    Serial.printf("[player] reconnecting (try %d)\n", retries);
-    request(cur, curIndex);
+  // Without WiFi a try is wasted; the moment it is back is the time for one.
+  static bool offline = false;
+  if (!retryWait) offline = false;
+  else {
+    if (millis() - dropAt >= RECOVER_FOR) giveUp("The station stopped");
+    else if (WiFi.status() != WL_CONNECTED) offline = true;
+    else if (offline || millis() - retryFrom >= retryWait) {
+      offline = false; retryWait = 0;
+      Serial.printf("[player] reconnecting (try %d)\n", retries);
+      request(cur, curIndex);
+    }
   }
   // Playing steadily again: the drop is over, and the next one starts afresh.
-  if (recovering && wantPlaying && !isConnecting && !pendingSet && !retryWait && millis() - connectAt > STEADY_AFTER) {
+  static unsigned long steadyFrom = 0;
+  bool sounding = wantPlaying && !isPaused && !isConnecting && !pendingSet && !opening && !retryWait &&
+                  hasPlayed && millis() - aliveAt < 2000;
+  if (!recovering || !sounding) steadyFrom = millis();
+  else if (millis() - steadyFrom > STEADY_AFTER) {
     recovering = false; retries = 0;
     Serial.println("[player] stream back");
   }
@@ -404,6 +462,7 @@ void loop() {
     pendingToggle = false;
     gapExpected = true;
     audio.pauseResume();   // a flag in the library; safe from here, as its examples do
+    if (!isPaused) aliveAt = millis();   // the silence of the pause is not a dropped stream
     Serial.println(isPaused ? "[player] paused" : "[player] playing");
   }
   if (volDirty) {
@@ -417,8 +476,9 @@ void loop() {
   if (!reporting && reportHandle) { vTaskDeleteWithCaps(reportHandle); reportHandle = nullptr; }
   if (justConnected) {
     justConnected = false;
-    remember();
-    if (!reporting) {
+    bool fresh = connectedFor == wanted && !recovering;   // coming back, it is remembered and reported already
+    if (fresh) remember();
+    if (fresh && !reporting) {
       if (reportHandle) { vTaskDeleteWithCaps(reportHandle); reportHandle = nullptr; }   // finished during remember(): deleted now, not overwritten
       reporting = true;
       String* id = new String(cur.id);
@@ -431,16 +491,18 @@ void loop() {
     bool running = audio.isRunning() && audio.inBufferFilled() > 4096;
     if (running) isConnecting = false;
     else if (millis() - connectAt > 15000) {
-      if (recovering) retryLater("This station isn't answering"); else giveUp("This station isn't answering");
+      // Bringing one back, an open still under way is waited for: a second
+      // behind it would only take its late result for its own.
+      if (!recovering) giveUp("This station isn't answering");
+      else if (!opening) retryLater("This station isn't answering");
     }
   }
   // Connected is not the same as playing: a station can open and then send
   // nothing the decoder can use, or stop sending. Silence from the start is
   // a station that does not work; silence later is a drop, retried as one.
-  if (wantPlaying && !isConnecting && !isPaused && !pendingSet && !eofFlag && millis() - connectAt > 9000) {
+  if (wantPlaying && !isConnecting && !isPaused && !pendingSet && !opening && !retryWait && !eofFlag && millis() - connectAt > 9000) {
     unsigned long heard = aliveAt;
-    bool sinceConnect = (long)(heard - connectAt) > 0;
-    if (!sinceConnect) { if (recovering) retryLater("No sound from this station"); else giveUp("No sound from this station"); }
+    if (!hasPlayed) { if (recovering) retryLater("No sound from this station"); else giveUp("No sound from this station"); }
     else if (millis() - heard > 8000) { Serial.println("[player] no sound for 8 s"); eofFlag = true; }
   }
   watchdog();

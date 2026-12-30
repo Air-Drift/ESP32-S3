@@ -16,6 +16,7 @@ namespace player {
   bool    running();              // a stream is open (paused counts)
   bool    paused();
   bool    connecting();           // a stream was asked for and has not started yet
+  bool    comingBack();           // it played, dropped, and is being brought back
   const Station& current();
   int     currentIndex();
   String  title();                // the stream's own "now playing", or ""

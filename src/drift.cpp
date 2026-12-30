@@ -114,7 +114,7 @@ void drift::loop() {
   // A drifted station that does not answer: drift on rather than sit there.
   if (st == LANDED && millis() - stAt < ANSWER_WITHIN + 1000) {
     bool failed = !player::running() && !player::connecting() && !player::paused() && player::lastError().length();
-    bool stuck = player::connecting() && millis() - stAt > ANSWER_WITHIN;
+    bool stuck = player::connecting() && !player::comingBack() && millis() - stAt > ANSWER_WITHIN;
     if ((failed || stuck) && retries < MAX_RETRIES) {
       retries++;
       msg = player::current().name + " didn't answer. Drifting on...";
