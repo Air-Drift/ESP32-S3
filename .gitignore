@@ -3,3 +3,10 @@
 *.bin
 dist/
 .batlog/
+# Made when the framework is rebuilt (custom_sdkconfig in platformio.ini)
+.dummy/
+managed_components/
+/CMakeLists.txt
+/src/CMakeLists.txt
+/dependencies.lock
+/sdkconfig.*

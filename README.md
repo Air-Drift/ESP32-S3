@@ -86,7 +86,7 @@ board in by USB, press one button in Chrome or Edge, and it is a radio.
   hotel WiFi.
 - **Firmware updates over WiFi** from the Device tab, or with one script.
 - **Remembers** the last station and volume and resumes after a power cut;
-  **reconnects** a dropped stream on its own.
+  **reconnects** a dropped stream on its own, for up to ten minutes.
 - **A serial console** for anyone who prefers typing, and a JSON API for
   everyone else: Home Assistant, a shortcut on a phone, a cron job.
 - **Private.** No account, no telemetry. The radio talks to airdrift.stream
@@ -347,6 +347,16 @@ scripts/ota.sh waveshare-185 [airdrift.local]   # build, verify, send over WiFi
 pio run -e devkit                               # just build
 pio device monitor                              # the serial console, 115200
 ```
+
+**The first build takes a few minutes longer.** `custom_sdkconfig` in
+`platformio.ini` rebuilds the ESP32 framework with a larger TCP window: the
+stock one is too small for a 320 kbps station on another continent. It
+downloads ESP-IDF, and replaces the framework libraries in `~/.platformio`,
+which your other projects share; they put the stock ones back when they are
+next built, and this one then rebuilds its own. To keep them apart, build with
+`PLATFORMIO_CORE_DIR` set to a folder of its own (the scripts in `scripts/`
+expect the usual one). `default_8MB.csv` is the framework's own partition
+table, here because that rebuild looks for it in the project.
 
 To find out which PSRAM a DevKitC has, read the `Embedded PSRAM` line of
 `pio pkg exec -- esptool.py --port /dev/ttyACM0 flash_id`. With the wrong env
