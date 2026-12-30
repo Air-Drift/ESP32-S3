@@ -3,6 +3,7 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <ESPmDNS.h>
+#include <esp_wifi.h>
 #include <vector>
 #include <algorithm>
 #include "player.h"
@@ -153,6 +154,20 @@ static void bindSetupPages() {
     wm.server->on(r, handleHidden);
 }
 
+// With several access points under one name, take the strongest. The default
+// fast scan joins whichever it hears first.
+static void preferStrongestAp() {
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  // Those cover new credentials only: a bare WiFi.begin(), and every
+  // reconnect, use the stored config as it is, so that has to change too.
+  wifi_config_t conf;
+  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) return;
+  conf.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+  conf.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+  if (esp_wifi_set_config(WIFI_IF_STA, &conf) != ESP_OK) Serial.println("[net] could not set the scan method");
+}
+
 static void onConnected() {
   Serial.printf("[net] connected to \"%s\" as %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
   if (!mdnsUp && MDNS.begin(HOSTNAME)) {
@@ -167,6 +182,7 @@ void net::begin() {
   WiFi.setHostname(HOSTNAME);
   WiFi.setSleep(false);  // modem sleep stalls streams
   WiFi.setAutoReconnect(true);
+  preferStrongestAp();
 
   wm.setConfigPortalBlocking(false);
   wm.setConfigPortalTimeout(0);
