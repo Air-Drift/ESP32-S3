@@ -33,6 +33,7 @@
 #include "spectrum.h"
 #include "coverart.h"
 #include "drift.h"
+#include "updater.h"
 #include <WiFi.h>
 #include <Preferences.h>
 
@@ -258,7 +259,7 @@ static void touchBegin() {
 // radio's page, where the whole directory is) and Favourites (the saved
 // stations, three at a time, and the one playing to add). Every target is a
 // thumb wide; the ring round the edge shows the volume; swipes are shortcuts.
-enum Screen { HOME, FAVS, ABOUT, PHONE, MENU };
+enum Screen { HOME, FAVS, ABOUT, PHONE, MENU, UPDATE };
 static Screen screen = HOME;
 static int favTop = 0;                   // the first favourite showing
 static const int FAV_ROWS = 3;
@@ -328,6 +329,12 @@ static void act(const String& id) {
   }
   else if (id == "home") { screen = HOME; uiEpoch++; }
   else if (id == "about") { screen = ABOUT; uiEpoch++; }
+  else if (id == "update") { screen = UPDATE; uiEpoch++; }
+  else if (id == "install") {
+    // Not from a screenshot of the page; and the notice covers its buttons at once.
+    if (screen == UPDATE && previewName.isEmpty() && updater::offered().length()) { updater::install(); display::busy("Updating firmware"); }
+  }
+  else if (id == "later") { updater::later(); screen = HOME; uiEpoch++; }
   else if (id == "phone") { phoneFrom = player::current().url; screen = PHONE; uiEpoch++; }
   else if (id == "reset") {
     if (millis() < resetArmedUntil) net::factoryReset();
@@ -839,6 +846,24 @@ static void drawMenu() {
   centred("or press the button again", 330, u8g2_font_helvR10_tf, DIM);
 }
 
+// A newer version: what it is, and the choice. Only Install installs.
+static void drawUpdate() {
+  String v = updater::offered().length() ? updater::offered() : String(AD_VERSION);   // the latter for a screenshot
+  brand(48, 24);
+  if (updater::failed()) {
+    centred("That didn't work", 104, u8g2_font_helvB18_tf, FG);
+    centred("Nothing was changed. Try again?", 130, u8g2_font_helvR12_tf, DIM);
+  } else {
+    centred("Version " + v + " is out", 104, u8g2_font_helvB18_tf, FG);
+    centred("This radio runs " AD_VERSION, 130, u8g2_font_helvR12_tf, DIM);
+  }
+  pill(186, 220, "Install", ACCENT, ON_GREEN, "install", u8g2_font_helvB18_tf, 56);
+  pill(254, 180, "Later", BTN, FG, "later", u8g2_font_helvB14_tf, 48);
+  centred("Takes about a minute.", 302, u8g2_font_helvR10_tf, DIM);
+  centred("Keep the radio powered.", 318, u8g2_font_helvR10_tf, DIM);
+  if (previewName.length()) hits.clear();   // a picture of the page has no buttons
+}
+
 static void drawHome() {
   const Station& s = player::current();
   bool nothing = s.name.isEmpty() || previewName == "empty";
@@ -887,6 +912,13 @@ static void drawHome() {
   gfx->setCursor(rx + pw / 2 - w / 2, py + 6); gfx->print("Favourites");
   addHit(lx - 4, py - ph / 2 - 8, pw + 4 + gap / 2, ph + 16, "phone");
   addHit(rx - gap / 2, py - ph / 2 - 8, pw + 4 + gap / 2, ph + 16, "favs");
+
+  // Between them and the battery, only when there is one: a newer version.
+  if (updater::offered().length()) {
+    gfx->drawRoundRect(C - 75, 297, 150, 24, 12, ACCENT);
+    centred("Update to " + updater::offered(), 313, u8g2_font_helvB10_tf, ACCENT);
+    addHit(C - 80, 295, 160, 40, "update");
+  }
 }
 
 // A round button with a chevron pointing back, leading home.
@@ -980,6 +1012,8 @@ static void draw() {
     drawFavs();
   } else if (pv == "about" || (pv.isEmpty() && screen == ABOUT)) {
     drawAbout();
+  } else if (pv == "update" || (pv.isEmpty() && screen == UPDATE)) {
+    drawUpdate();
   } else if (pv == "phone" || (pv.isEmpty() && screen == PHONE)) {
     drawPhone();
   } else {
@@ -1031,6 +1065,7 @@ void display::loop() {
   }
   if (dimmed) { dimmed = false; ledcWrite(PIN_LCD_BL, 220); }
   const Station& s = player::current();
+  if (screen == UPDATE && updater::offered().isEmpty()) { screen = HOME; uiEpoch++; }
   if (screen == PHONE && s.url != phoneFrom) { screen = HOME; uiEpoch++; }   // a station was picked on the phone
   // The visualiser: on the home screen, playing, untouched for a few seconds.
   bool canViz = screen == HOME && previewName.isEmpty() && busyText.isEmpty() && net::connected() && !net::portalOpen() &&
@@ -1045,7 +1080,7 @@ void display::loop() {
   if (viz) { draw(); shown = ""; return; }
   String key = String(power::percent()) + power::usb() + "|" + s.name + "|" + busyText + previewName + "|" + (net::joining().length() ? String((millis() / 400) % 3) : String("-")) + "|" + player::title() + "|" + player::codec() + "|" + player::volume() + "|" +
                player::running() + player::paused() + "|" + net::connected() + net::portalOpen() + "|" +
-               (millis() < flashUntil ? flash : "") + "|" + screen + "|" + favTop + "|" + favourites::list().size() + "|" +
+               (millis() < flashUntil ? flash : "") + "|" + screen + updater::offered() + updater::failed() + "|" + favTop + "|" + favourites::list().size() + "|" +
                drift::state() + drift::message() + tunerShowing() + driftLocked() + (millis() < wifiArmedUntil) + "|" + directory::source + "|" + directory::stations.size() + "|" + player::currentIndex() + "|" + uiEpoch +
                "|" + player::connecting() + (millis() < resetArmedUntil);
   if (key != shown) { shown = key; draw(); }

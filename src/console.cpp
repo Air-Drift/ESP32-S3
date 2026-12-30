@@ -83,7 +83,7 @@ static void help() {
 "  radio                    leave the charge screen and start the radio\n"
 "  update [now]             check the project's releases for a newer firmware; 'now' installs it\n"
 "  screen                   the screen as a BMP, base64, between marker lines\n"
-"  ui <name>                show a screen for a screenshot: home empty favs about phone setup busy charge viz; ui off\n"
+"  ui <name>                show a screen for a screenshot: home empty favs about phone update setup busy charge viz; ui off\n"
 "  drift [mood]             a station somewhere on Earth, or in a mood (jazz, news, ...)\n"
     "  popular | trending       load that list from airdrift.stream\n"
     "  favourites               load the saved stations\n"

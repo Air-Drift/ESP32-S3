@@ -90,8 +90,8 @@ board in by USB, press one button in Chrome or Edge, and it is a radio.
 - **A serial console** for anyone who prefers typing, and a JSON API for
   everyone else: Home Assistant, a shortcut on a phone, a cron job.
 - **Private.** No account, no telemetry. The radio talks to airdrift.stream
-  for lists, to Radio Browser for search and play counts, and to the station
-  you are listening to.
+  for lists, to Radio Browser for search and play counts, to the station you are
+  listening to, and to GitHub to see if there is a newer version.
 
 ## The radios
 
@@ -251,6 +251,11 @@ the progress on its screen, writes it to its spare app partition, checks it
 and restarts on it; the page reconnects when it is back. About a minute in
 all. Keep the power on. On the console, `update` checks and `update now`
 installs.
+
+A radio with a screen also looks by itself, a minute after it is online and
+then once a day. When there is a newer version, a small **Update to** button
+shows on the home screen: tap it, then **Install**, or **Later** to be asked
+again another day. It never installs by itself.
 
 The same tab takes an upload of your own build (`firmware.bin`, which
 PlatformIO leaves in `.pio/build/<env>/`, or a release's
