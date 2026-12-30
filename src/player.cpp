@@ -59,14 +59,23 @@ static bool              debug = false;   // print the decoder's own info lines
 // The stream has started, unless this is news of the one before it.
 static void started() { if (!retryWait && !pendingSet) isConnecting = false; }
 
+static bool discarding = false;   // the news still queued is of a station that is over; audio task only
+
+static void setTitle(const char* t) {
+  xSemaphoreTake(titleLock, portMAX_DELAY); streamTitle = t; xSemaphoreGive(titleLock);
+}
+
+static void setError(const char* e) {
+  xSemaphoreTake(pendLock, portMAX_DELAY); lastErr = e; xSemaphoreGive(pendLock);
+}
+
 static void onAudio(Audio::msg_t m) {
+  if ((discarding || pendingSet) && m.e != Audio::evt_log) return;
   switch (m.e) {
     case Audio::evt_streamtitle:
-      xSemaphoreTake(titleLock, portMAX_DELAY);
-      streamTitle = m.msg ? m.msg : "";
-      xSemaphoreGive(titleLock);
+      setTitle(m.msg ? m.msg : "");
       started();
-      Serial.printf("[now] %s\n", streamTitle.c_str());
+      Serial.printf("[now] %s\n", m.msg ? m.msg : "");
       break;
     case Audio::evt_name:
       if (m.msg && *m.msg && cur.name.isEmpty()) cur.name = m.msg;
@@ -117,6 +126,11 @@ static volatile uint32_t heldMs = 0, heldBytes = 0;   // the last wait, for the 
 static bool Audio::* libraryStopping();
 template <bool Audio::* M> struct Peek { friend bool Audio::* libraryStopping() { return M; } };
 template struct Peek<&Audio::m_f_lockInBuffer>;
+// And the call that hands out its queued news, private too.
+using NewsCall = bool (Audio::*)();
+static NewsCall libraryNews();
+template <NewsCall M> struct PeekNews { friend NewsCall libraryNews() { return M; } };
+template struct PeekNews<&Audio::get_info>;
 
 void player::beforeSound() {
   static unsigned long last = 0;
@@ -239,10 +253,19 @@ void player::begin() {
   Serial.printf("[player] I2S on BCLK %d, LRC %d, DOUT %d; volume %d\n", PIN_I2S_BCLK, PIN_I2S_LRC, PIN_I2S_DOUT, vol);
 }
 
+// Nothing is wanted any more, and whatever is still opening is nobody's.
+static void wantNothing() {
+  xSemaphoreTake(pendLock, portMAX_DELAY);
+  wantPlaying = false; isConnecting = false; pendingSet = false;
+  recovering = false; retryWait = 0;
+  wanted = wanted + 1;
+  xSemaphoreGive(pendLock);
+}
+
 // Hands a station to the audio task, which opens it.
 static void request(const Station& s, int index) {
   cur = s; curIndex = index;
-  streamTitle = ""; bitrate = 0;
+  setTitle(""); bitrate = 0;
   xSemaphoreTake(pendLock, portMAX_DELAY);
   lastErr = "";
   isPaused = false; eofFlag = false; openFailed = false;
@@ -257,8 +280,10 @@ static void request(const Station& s, int index) {
 // "connecting", and carried out by the audio task, so the connect (which
 // can take seconds) blocks nobody who is drawing.
 bool player::play(const Station& s, int index) {
-  if (s.url.isEmpty()) { lastErr = "station has no stream"; return false; }
-  recovering = false; retryWait = 0; retries = 0;   // asked for: whatever was being brought back is over
+  if (!pendLock) return false;   // not begun yet: the charge screen
+  if (s.url.isEmpty()) { setError("station has no stream"); return false; }
+  wantNothing();   // whatever was opening or being brought back is over
+  retries = 0;
   request(s, index);
   return true;
 }
@@ -268,6 +293,11 @@ static void connectNow() {
   xSemaphoreTake(pendLock, portMAX_DELAY);
   Station s = pendingSt;
   uint32_t mine = pendingFor;
+  if (recovering && millis() - dropAt >= RECOVER_FOR) {   // asked for in time, but its turn came too late
+    openFailed = true; pendingSet = false;                // the main loop gives up
+    xSemaphoreGive(pendLock);
+    return;
+  }
   connectAt = millis();   // the connect itself can take a while: time it from here
   opening = true;         // both before pendingSet goes: the main loop times by them once it has
   pendingSet = false;
@@ -275,6 +305,8 @@ static void connectNow() {
   LOCK();
   holdOff = true;
   audio.stopSong();
+  discarding = true; (audio.*libraryNews())(); discarding = false;   // the library's queue outlives the stream
+  setTitle(""); bitrate = 0;
   eofFlag = false; hasPlayed = false;   // those were the last stream's
   Serial.printf("[player] %s  (%s %s %u kbps)\n", s.name.c_str(), s.country.c_str(), s.codec.c_str(), s.bitrate);
   Serial.printf("[player] %s\n", s.url.c_str());
@@ -303,23 +335,16 @@ static void connectNow() {
 }
 
 bool player::playIndex(int i) {
-  if (i < 0 || i >= (int)directory::stations.size()) { lastErr = "no such station number"; return false; }
+  if (!pendLock) return false;
+  if (i < 0 || i >= (int)directory::stations.size()) { setError("no such station number"); return false; }
   return play(directory::stations[i], i);
 }
 
-// Nothing is wanted any more, and whatever is still opening is nobody's.
-static void wantNothing() {
-  xSemaphoreTake(pendLock, portMAX_DELAY);
-  wantPlaying = false; isConnecting = false; pendingSet = false;
-  recovering = false; retryWait = 0;
-  wanted = wanted + 1;
-  xSemaphoreGive(pendLock);
-}
-
 void player::stop() {
+  if (!pendLock) return;
   wantNothing();
   wantStop = true;                       // the audio task stops it; never wait behind a connect here
-  isPaused = false; streamTitle = "";
+  isPaused = false; setTitle("");
   Serial.println("[player] stopped");
 }
 
@@ -327,8 +352,10 @@ void player::stop() {
 // or a click never waits behind the decoder's network reads.
 void player::togglePause() {
   if (retryWait) { retryWait = 1; return; }   // waiting to try again: a tap tries now
-  if (isConnecting || pendingSet || opening) return;
-  if (wantPlaying || isPaused) { gapExpected = true; isPaused = !isPaused; pendingToggle = !pendingToggle; }
+  if (wantPlaying || isPaused) {
+    if (isConnecting || pendingSet || opening) return;
+    gapExpected = true; isPaused = !isPaused; pendingToggle = !pendingToggle;
+  }
   else if (!cur.url.isEmpty()) play(cur, curIndex);
 }
 
@@ -356,7 +383,7 @@ bool player::connecting()   { return isConnecting; }
 bool player::comingBack()   { return recovering; }
 const Station& player::current() { return cur; }
 int  player::currentIndex() { return curIndex; }
-String player::title()      { xSemaphoreTake(titleLock, portMAX_DELAY); String t = streamTitle; xSemaphoreGive(titleLock); return t; }
+String player::title()      { if (!titleLock) return String(); xSemaphoreTake(titleLock, portMAX_DELAY); String t = streamTitle; xSemaphoreGive(titleLock); return t; }
 String player::lastError() {
   if (!pendLock) return lastErr;   // the charge screen: the player has not begun
   xSemaphoreTake(pendLock, portMAX_DELAY); String e = lastErr; xSemaphoreGive(pendLock); return e;
@@ -398,7 +425,7 @@ void player::resumeLast() {
 
 static void giveUp(const char* why) {
   wantNothing();
-  lastErr = why;
+  setError(why);
   wantStop = true;   // the audio task stops it
   Serial.printf("[player] %s; stopped\n", why);
 }
@@ -461,8 +488,11 @@ void loop() {
   if (pendingToggle) {
     pendingToggle = false;
     gapExpected = true;
-    audio.pauseResume();   // a flag in the library; safe from here, as its examples do
-    if (!isPaused) aliveAt = millis();   // the silence of the pause is not a dropped stream
+    bool done = audio.pauseResume();   // a flag in the library; safe from here, as its examples do
+    if (!isPaused) {
+      aliveAt = millis();         // the silence of the pause is not a dropped stream
+      if (!done) eofFlag = true;  // but the stream ended during it: bring it back now
+    }
     Serial.println(isPaused ? "[player] paused" : "[player] playing");
   }
   if (volDirty) {
@@ -487,7 +517,7 @@ void loop() {
       if (xTaskCreatePinnedToCoreWithCaps(reportTask, "report", 12288, id, 1, &reportHandle, tskNO_AFFINITY, caps) != pdPASS) { delete id; reporting = false; reportHandle = nullptr; }
     }
   }
-  if (isConnecting && !pendingSet && !retryWait && millis() - connectAt > 1500) {
+  if (isConnecting && !pendingSet && !retryWait && !openFailed && millis() - connectAt > 1500) {
     bool running = audio.isRunning() && audio.inBufferFilled() > 4096;
     if (running) isConnecting = false;
     else if (millis() - connectAt > 15000) {
